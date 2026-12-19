@@ -1,0 +1,150 @@
+name: WoW Forever
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview in logs, start once, or check for new updates
+        type: choice
+        options: [preview, start, check]
+        default: preview
+permissions:
+  contents: write
+concurrency: forever-news
+jobs:
+  news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Read Blizzard updates
+        shell: python
+        env:
+          MODE: ${{ inputs.mode }}
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          import datetime as dt, html, json, os, re, subprocess, time
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          
+          base = 'https://us.forums.blizzard.com/en/wow'
+          state = Path('last-post.txt')
+          mode = os.getenv('MODE') or 'check'
+          hook = os.getenv('HOOK','').strip()
+          
+          def get(path):
+              for attempt in range(3):
+                  try:
+                      with urlopen(Request(base+path,headers={'User-Agent':'ForeverNews/1.0'}),timeout=20) as r:
+                          return json.load(r)
+                  except (OSError, ValueError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(3)
+          
+          def wanted(p):
+              title = p['topic_title'].lower()
+              if p['category_id'] not in (346,347,348,349,352) or re.search(r'\bptr\b|public test realm', title):
+                  return False
+              return bool(re.search(r'hotfix|patch notes|tuning|adjustment|balance change|class change|gameplay change|content update|update notes|forever update|letter from the wow forever team',title))
+          
+          def clean(s):
+              return re.sub(r'([*_~`|\\])',r'\\\1',' '.join(html.unescape(s).split())).replace('@','@\u200b')
+          
+          def card(p):
+              link = f"{base}/t/{p['topic_slug']}/{p['topic_id']}/{p['post_number']}"
+              hot = 'hotfix' in p['topic_title'].lower()
+              title = clean(p['topic_title'])
+              date = dt.date.fromisoformat(p['created_at'][:10]).strftime('%d %b %Y')
+              try:
+                  body = get(f"/posts/{p['id']}.json")['cooked']
+              except (OSError, ValueError, KeyError):
+                  body = p['excerpt']
+              body = re.sub(r'<aside\b.*?</aside>', '', body, flags=re.S)
+              body = re.sub(r'</?(?:p|ul|ol|li|br|div|h[1-6])\b[^>]*>', '\n', body)
+              rows = []
+              heading = ''
+              for line in body.splitlines():
+                  s = clean(re.sub('<[^>]+>', '', line))
+                  if not s or re.match(r"developers?[’']? notes?",s,re.I):
+                      continue
+                  # The forum renames the whole thread on each new hotfix.
+                  if hot and not rows and re.fullmatch(r'[A-Za-z]+ \d{1,2}, \d{4}',s):
+                      title = 'WoW Forever • Hotfixes • '+s
+                      continue
+                  if re.fullmatch(r'\s*<(strong|b)>(.*?)</\1>\s*',line) and len(s)<90:
+                      heading = '**'+s+'**'
+                      continue
+                  if len(s)>380:
+                      s = s[:375].rsplit(' ',1)[0]+'…'
+                  rows.append((heading+'\n' if heading else '')+'• '+s)
+                  heading = ''
+              desc = ''
+              for row in rows:
+                  if len((desc+row).encode('utf-16-le'))>3200:
+                      desc+='\n*More changes in the full post.*'
+                      break
+                  desc+=row+'\n'
+              desc = desc.strip() or clean(p['excerpt'])[:700]
+              return {'allowed_mentions':{'parse':[]}, 'embeds':[{
+                  'title':title[:125], 'url':link, 'color':0xE7AC49 if hot else 0x66BDB4,
+                  'description':desc+f'\n\n[Read the full Blizzard post ↗]({link})',
+                  'footer':{'text':'WoW Forever  •  '+('Hotfix highlights' if hot else 'Blizzard update')+'  •  Posted '+date+' UTC'}
+              }]}
+          
+          def deliver(payload):
+              if not re.fullmatch(r'https://discord.com/api/webhooks/\d+/[\w.-]+',hook):
+                  raise SystemExit('Check the DISCORD_WEBHOOK_URL repository secret.')
+              req = Request(hook+'?wait=true',data=json.dumps(payload).encode(),
+                            headers={'Content-Type':'application/json','User-Agent':'ForeverNews/1.0'})
+              try:
+                  with urlopen(req,timeout=25) as r:
+                      assert json.load(r)['id']
+              except Exception as e:
+                  raise SystemExit('Discord delivery failed. Check the channel and webhook. HTTP '+str(getattr(e,'code','unknown'))) from None
+          
+          def save(n):
+              state.write_text(str(n)+'\n')
+              for args in [['add',str(state)],['-c','user.name=github-actions[bot]','-c','user.email=41898282+github-actions[bot]@users.noreply.github.com','commit','-m','Remember Blizzard post '+str(n)],['push']]:
+                  subprocess.run(['git',*args],check=True)
+          
+          def main():
+              if mode=='check' and not state.exists():
+                  print('Waiting for manual start.')
+                  return
+              last = int(state.read_text()) if state.exists() else 0
+              posts = {}
+              for page in range(5):
+                  batch = get('/groups/blizzard-tracker/posts.json'+(f'?page={page}' if page else ''))['posts']
+                  if not batch:
+                      break
+                  posts.update({p['id']:p for p in batch if wanted(p)})
+                  if last and min(p['id'] for p in batch)<=last:
+                      break
+                  if not last and any('hotfix' in p['topic_title'].lower() for p in posts.values()):
+                      break
+              if mode=='preview' or not last:
+                  latest = max((n for n,p in posts.items() if 'hotfix' in p['topic_title'].lower()),default=None)
+                  if not latest:
+                      raise SystemExit('No recent Forever hotfix found in the tracker.')
+                  payload = card(posts[latest])
+                  if mode=='preview':
+                      print(json.dumps(payload,ensure_ascii=False,indent=2))
+                      return
+                  if mode!='start':
+                      raise SystemExit('Choose start to initialise.')
+                  deliver(payload)
+                  save(max(posts))
+                  return
+              for n in sorted(posts):
+                  if n>last:
+                      deliver(card(posts[n]))
+                      save(n)
+                      time.sleep(2)
+              print('Check complete.')
+          
+          if __name__=='__main__':
+              main()
